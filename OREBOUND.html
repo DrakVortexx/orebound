@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>OREBOUND</title>
+<meta name="claude:search" content="OREBOUND is a first-person 3D mining game. Dig through torch-lit caves, sell ore, buy upgrades, unlock new worlds and finish quests.">
+<style>
+:root{box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+html,body{margin:0;height:100%;overflow:hidden;background:#100c0a;color:#f3e7d3;font:15px system-ui,sans-serif;user-select:none}
+canvas{display:block}
+div.h{position:fixed;text-shadow:0 1px 3px #000;pointer-events:none}
+#stats{left:14px;top:14px;line-height:1.6}#quest{right:14px;top:14px;text-align:right;max-width:45%}
+#help{left:14px;bottom:12px;font-size:13px;opacity:.75}
+#aim{left:50%;top:50%;transform:translate(-50%,-50%);text-align:center}
+#bar{width:110px;height:5px;background:#0008;margin:4px auto}#fill{height:100%;width:0;background:#ffb547}
+#toast{left:0;right:0;bottom:18%;text-align:center;font-size:18px;color:#ffd27a}
+#menu{position:fixed;inset:6% 0 auto;margin:auto;width:min(560px,94%);max-height:84%;overflow:auto;background:#1d1613f2;border:2px solid #8a5a2b;padding:14px;display:none}
+button{background:#d98a2b;color:#1b1009;border:0;padding:7px 12px;font:600 14px system-ui;cursor:pointer;margin:2px}
+button:disabled{opacity:.35;cursor:default}
+.r{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid #ffffff1a}
+h1{font:700 30px Georgia,serif;margin:0 0 6px;letter-spacing:.08em}
+</style></head><body>
+<div class="h" id="stats"></div><div class="h" id="quest"></div>
+<div class="h" id="aim">+<div id="bar"><div id="fill"></div></div><span id="name"></span></div>
+<div class="h" id="toast"></div>
+<div class="h" id="help">WASD move, mouse or arrows look, hold click or Space to mine<br>Tab menu, E sell at the gold ring, R return to ring</div>
+<div id="menu"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const W=25,H=4,D=25,SPAWN=12;
+const WORLDS=[
+{name:'Dusty Hollow',cost:0,pick:0,rock:0x8a6a50,fog:0x140d09,hp:3,ores:[['Coal',4,4,0x222226],['Copper',9,6,0xe0803a],['Iron',18,9,0xd9c3b0],['Gold',45,14,0xffc526]]},
+{name:'Frost Grotto',cost:1500,pick:2,rock:0x6d8496,fog:0x08131d,hp:12,ores:[['Silver',40,18,0xdfe8ee],['Sapphire',90,26,0x2767ff],['Mithril',170,36,0x55ffd8],['Frost diamond',420,55,0xaaf4ff]]},
+{name:'Magma Core',cost:12000,pick:5,rock:0x4a302c,fog:0x200703,hp:40,ores:[['Obsidian',220,60,0x5a2d8c],['Ruby',480,85,0xff1f45],['Sunstone',900,120,0xff8a00],['Starcore',2400,200,0xfff27a]]}];
+const UPS={power:['Pickaxe power',60,1.75],speed:['Swing speed',90,1.9],bag:['Backpack',50,1.7],lamp:['Headlamp',80,2],luck:['Luck',150,2.1]};
+const fresh=()=>({money:0,earned:0,up:{power:0,speed:0,bag:0,lamp:0,luck:0},inv:{},open:[0],world:0,mined:0,ores:0,rare:0,sold:0,qi:0,qp:0,ach:[],stars:0});
+let S=fresh();try{Object.assign(S,JSON.parse(localStorage.getItem('orebound')))}catch(e){}
+const save=()=>{try{localStorage.setItem('orebound',JSON.stringify(S))}catch(e){}};
+const $=id=>document.getElementById(id);
+const count=()=>Object.values(S.inv).reduce((a,b)=>a+b,0);
+const cap=()=>20+S.up.bag*12;
+const value=n=>{for(const w of WORLDS)for(const o of w.ores)if(o[0]==n)return o[1];return n=='Ancient relic'?750:120};
+
+/* quests and achievements */
+function quest(){const i=S.qi,t=i%3,tier=1+Math.floor(i/3);
+return t==0?{k:'mined',n:25*tier,text:'Break '+25*tier+' blocks',pay:60*tier*tier}:
+t==1?{k:'ores',n:10*tier,text:'Collect '+10*tier+' ores',pay:90*tier*tier}:
+{k:'sold',n:150*tier*tier,text:'Sell $'+150*tier*tier+' of loot',pay:100*tier*tier}}
+const ACH=[['First swing','mined',1,20],['Tunneler','mined',250,300],['Mountain mover','mined',2000,3000],['Prospector','ores',50,200],['Vein lord','ores',500,2500],['Lucky break','rare',1,100],['Treasure hunter','rare',25,2000],['Merchant','earned',1000,150],['Tycoon','earned',50000,5000]];
+function progress(k,n){S[k]+=n;if(quest().k==k){S.qp+=n;const q=quest();if(S.qp>=q.n){S.money+=q.pay;S.qi++;S.qp=0;toast('Quest complete: +$'+q.pay);tone(660,.3)}}
+ACH.forEach(a=>{if(!S.ach.includes(a[0])&&S[a[1]]>=a[2]){S.ach.push(a[0]);S.money+=a[3];toast('Achievement: '+a[0]+', +$'+a[3])}})}
+
+/* renderer */
+const R=new THREE.WebGLRenderer({antialias:true});R.setPixelRatio(Math.min(devicePixelRatio,1.5));R.autoClear=false;document.body.prepend(R.domElement);
+const scene=new THREE.Scene(),cam=new THREE.PerspectiveCamera(75,1,.05,60);cam.rotation.order='YXZ';scene.add(cam);
+const lamp=new THREE.PointLight(0xffd9a0,1.2,11,1.5);cam.add(lamp);
+scene.add(new THREE.HemisphereLight(0x8899bb,0x221100,.3));
+const tool=new THREE.Scene(),tcam=new THREE.PerspectiveCamera(60,1,.05,10),pick=new THREE.Group();
+tool.add(new THREE.HemisphereLight(0xfff0d8,0x332211,1.1),pick);
+const std=(c,o)=>new THREE.MeshStandardMaterial(Object.assign({color:c,roughness:.8,flatShading:true},o));
+const handle=new THREE.Mesh(new THREE.CylinderGeometry(.025,.032,.65,8),std(0x7a4b24));
+const headMat=std(0x9aa3ad,{metalness:.7,roughness:.35}),head=new THREE.Group();head.position.y=.31;
+[-1,1].forEach(s=>{const m=new THREE.Mesh(new THREE.ConeGeometry(.045,.27,6),headMat);m.position.set(s*.13,-.025,0);m.rotation.z=-s*1.85;head.add(m)});
+head.add(new THREE.Mesh(new THREE.BoxGeometry(.08,.09,.08),headMat));pick.add(handle,head);pick.rotation.order='YXZ';
+function size(){R.setSize(innerWidth,innerHeight);cam.aspect=tcam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();tcam.updateProjectionMatrix()}
+addEventListener('resize',size);size();
+
+/* textures and geometry */
+const cv=document.createElement('canvas');cv.width=cv.height=64;const g=cv.getContext('2d');
+for(let i=0;i<64;i+=2)for(let j=0;j<64;j+=2){const v=150+Math.random()*105|0;g.fillStyle=`rgb(${v},${v},${v})`;g.fillRect(i,j,2,2)}
+const tex=new THREE.CanvasTexture(cv);
+const rockGeo=new THREE.BoxGeometry(1,1,1,3,3,3),pa=rockGeo.attributes.position;
+for(let i=0;i<pa.count;i++){const x=pa.getX(i),y=pa.getY(i),z=pa.getZ(i),n=k=>Math.sin(x*91+y*47+z*23+k)*.045;pa.setXYZ(i,x+n(1),y+n(2),z+n(3))}
+rockGeo.computeVertexNormals();
+const gemGeo=new THREE.OctahedronGeometry(.11),cubeGeo=new THREE.BoxGeometry(.08,.08,.08);
+
+/* world */
+let grid,group,rockM,bedM,oreM,torches=[],bits=[];
+const id=(x,y,z)=>x+W*(z+D*y),get=(x,y,z)=>x<0||z<0||y<0||x>=W||z>=D||y>=H?-1:grid[id(x,y,z)];
+const rnd=n=>Math.random()*n|0;
+function load(w){
+const C=WORLDS[w];S.world=w;if(group){scene.remove(group);group.traverse(o=>{if(o.material)o.material.dispose()})}
+group=new THREE.Group();scene.add(group);torches=[];bits=[];
+scene.background=new THREE.Color(C.fog);scene.fog=new THREE.Fog(C.fog,3,15);
+grid=new Int8Array(W*H*D).fill(1);
+const air=(x,z)=>{if(x>=0&&z>=0&&x<W&&z<D)for(let y=0;y<3;y++)grid[id(x,y,z)]=0};
+for(let x=-2;x<3;x++)for(let z=-2;z<3;z++)air(SPAWN+x,SPAWN+z);
+for(let c=0;c<5;c++){let x=SPAWN,z=SPAWN;for(let s=0;s<28;s++){Math.random()<.5?x+=rnd(3)-1:z+=rnd(3)-1;x=Math.max(1,Math.min(W-2,x));z=Math.max(1,Math.min(D-2,z));air(x,z);air(x+1,z)}}
+for(let v=0;v<150;v++){let x=rnd(W),y=rnd(H),z=rnd(D);const far=Math.hypot(x-SPAWN,z-SPAWN)/17;
+const tier=Math.min(3,Math.floor(Math.pow(Math.random(),2.2-far*1.4)*4));
+for(let k=0;k<5;k++){if(get(x,y,z)>0)grid[id(x,y,z)]=2+tier;const a=rnd(3);if(a==0)x+=rnd(3)-1;else if(a==1)y+=rnd(3)-1;else z+=rnd(3)-1}}
+const inst=(geo,mat,n)=>{const m=new THREE.InstancedMesh(geo,mat,n);m.frustumCulled=false;group.add(m);return m};
+rockM=inst(rockGeo,std(C.rock,{map:tex}),W*H*D);
+bedM=inst(rockGeo,std(new THREE.Color(C.rock).multiplyScalar(.45),{map:tex}),W*H*4+8);
+oreM=C.ores.map(o=>inst(gemGeo,std(o[3],{emissive:o[3],emissiveIntensity:.35,metalness:.4,roughness:.25}),6000));
+const ft=tex.clone();ft.needsUpdate=true;ft.wrapS=ft.wrapT=THREE.RepeatWrapping;ft.repeat.set(W,D);
+[0,H].forEach(y=>{const p=new THREE.Mesh(new THREE.PlaneGeometry(W,D),std(new THREE.Color(C.rock).multiplyScalar(.6),{map:ft}));p.rotation.x=y?Math.PI/2:-Math.PI/2;p.position.set(W/2,y,D/2);group.add(p)});
+const ring=new THREE.Mesh(new THREE.TorusGeometry(1.3,.05,8,40),new THREE.MeshBasicMaterial({color:0xffc526}));ring.rotation.x=Math.PI/2;ring.position.set(SPAWN+.5,.05,SPAWN+.5);group.add(ring);
+[[-1.9,-1.9],[2.9,-1.9],[-1.9,2.9],[2.9,2.9]].forEach(([x,z])=>{const l=new THREE.PointLight(0xff8a30,1,7,2);l.position.set(SPAWN+x,2,SPAWN+z);
+const f=new THREE.Mesh(new THREE.ConeGeometry(.08,.25,6),new THREE.MeshBasicMaterial({color:0xffa640}));f.position.copy(l.position);group.add(l,f);torches.push({l,f})});
+build();cam.position.set(SPAWN+.5,1.6,SPAWN+.5);yaw=0;pitch=0;save();hud()}
+const M=new THREE.Object3D();
+function put(m,x,y,z,s,rx,ry){M.position.set(x,y,z);M.rotation.set(rx||0,ry||0,0);M.scale.set(s,s,s);M.updateMatrix();m.setMatrixAt(m.count++,M.matrix)}
+const N=[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+function build(){
+[rockM,bedM,...oreM].forEach(m=>m.count=0);
+for(let y=0;y<H;y++)for(let z=0;z<D;z++)for(let x=0;x<W;x++){const t=grid[id(x,y,z)];if(!t)continue;
+const open=N.filter(n=>get(x+n[0],y+n[1],z+n[2])==0);if(!open.length)continue;
+put(rockM,x+.5,y+.5,z+.5,1,(x*3+y)%4*Math.PI/2,(z+y)%4*Math.PI/2);
+if(t>1)open.forEach(n=>{for(let k=0;k<3;k++){const j=a=>a?a*.5:Math.sin(x*7+y*13+z*5+k*4+n[0]+n[2]*2+j.i++)*.32;j.i=0;put(oreM[t-2],x+.5+j(n[0]),y+.5+j(n[1]),z+.5+j(n[2]),1-k*.22,k,k*2)}})}
+for(let y=0;y<H;y++)for(let i=0;i<W;i++){put(bedM,i+.5,y+.5,-.5,1);put(bedM,i+.5,y+.5,D+.5,1);put(bedM,-.5,y+.5,i+.5,1);put(bedM,W+.5,y+.5,i+.5,1)}
+[rockM,bedM,...oreM].forEach(m=>m.instanceMatrix.needsUpdate=true)}
+
+/* audio, messages, HUD */
+let ac;function tone(f,d,type){try{ac=ac||new AudioContext();const o=ac.createOscillator(),v=ac.createGain();o.type=type||'triangle';o.frequency.value=f;v.gain.setValueAtTime(.08,ac.currentTime);v.gain.exponentialRampToValueAtTime(.001,ac.currentTime+d);o.connect(v).connect(ac.destination);o.start();o.stop(ac.currentTime+d)}catch(e){}}
+let tt;function toast(m){$('toast').textContent=m;clearTimeout(tt);tt=setTimeout(()=>$('toast').textContent='',2500)}
+function hud(){$('stats').innerHTML=`<b>$${Math.floor(S.money)}</b><br>Bag ${count()}/${cap()}<br>${WORLDS[S.world].name}${S.stars?'<br>Stars '+S.stars:''}`;
+const q=quest();$('quest').innerHTML=`${q.text}<br>${S.qp}/${q.n}, pays $${q.pay}`;
+lamp.distance=10+S.up.lamp*2.5;lamp.intensity=1.2+S.up.lamp*.15;headMat.color.setHSL((.58+S.up.power*.09)%1,S.up.power?.6:.08,.6)}
+
+/* mining */
+let target=null,dmg=0,swing=0,combo=0,last=0,yaw=0,pitch=0,mining=false,shake=0;
+function aim(){const d=new THREE.Vector3();cam.getWorldDirection(d);const p=cam.position;
+for(let t=0;t<3.6;t+=.04){const x=Math.floor(p.x+d.x*t),y=Math.floor(p.y+d.y*t),z=Math.floor(p.z+d.z*t),v=get(x,y,z);if(v)return v>0?{x,y,z,v,t,d}:null}return null}
+const hpOf=v=>v==1?WORLDS[S.world].hp:WORLDS[S.world].ores[v-2][2];
+function hit(){const t=target;if(!t)return;
+if(t.v>1&&count()>=cap()){toast('Bag full. Press R, then E to sell.');return}
+const crit=Math.random()<.05+S.up.luck*.02;
+dmg+=(1+S.up.power*1.3+S.up.power**2*.25)*(crit?3:1);
+tone(crit?520:150+rnd(60),.07,'square');shake=.025;
+const col=t.v>1?WORLDS[S.world].ores[t.v-2][3]:WORLDS[S.world].rock;
+const at=cam.position.clone().addScaledVector(t.d,t.t-.1),n=dmg>=hpOf(t.v)?16:5;
+for(let i=0;i<n;i++){const m=new THREE.Mesh(cubeGeo,new THREE.MeshBasicMaterial({color:col}));m.position.copy(at);group.add(m);bits.push({m,life:.7,v:new THREE.Vector3(Math.random()*3-1.5,Math.random()*3,Math.random()*3-1.5)})}
+if(dmg>=hpOf(t.v))smash(t)}
+function smash(t){grid[id(t.x,t.y,t.z)]=0;dmg=0;build();
+const now=performance.now();combo=now-last<4000?combo+1:1;last=now;
+const luck=S.up.luck*.03+Math.min(combo,30)*.004;
+if(t.v>1){const n=WORLDS[S.world].ores[t.v-2][0],q=Math.min(cap()-count(),Math.random()<luck?2:1);S.inv[n]=(S.inv[n]||0)+q;progress('ores',q);toast('+'+q+' '+n+(combo>4?', combo '+combo:''));tone(880,.2)}
+if(Math.random()<.015+luck/8&&count()<cap()){const n=Math.random()<.12?'Ancient relic':'Geode';S.inv[n]=(S.inv[n]||0)+1;progress('rare',1);toast('Rare drop: '+n+'!');tone(1320,.5,'sine')}
+progress('mined',1);save();hud()}
+
+/* actions and menu */
+const atRing=()=>Math.hypot(cam.position.x-SPAWN-.5,cam.position.z-SPAWN-.5)<2;
+function sell(){if(!atRing())return toast('Sell inside the gold ring. R takes you there.');
+let total=0;for(const n in S.inv)total+=S.inv[n]*value(n);total=Math.round(total*(1+S.stars*.5));if(!total)return toast('Your bag is empty. Mine some ore.');
+S.inv={};S.money+=total;progress('earned',total);progress('sold',total);toast('Sold for $'+total);tone(990,.3);save();hud()}
+const price=k=>Math.round(UPS[k][1]*UPS[k][2]**S.up[k]);
+let tab='Bag',open=true;
+const row=(t,b)=>`<div class="r"><span>${t}</span>${b||''}</div>`,btn=(a,t,off)=>`<button data-a="${a}" ${off?'disabled':''}>${t}</button>`;
+function menu(){const el=$('menu');el.style.display=open?'block':'none';if(!open)return;
+let h='<h1>OREBOUND</h1>'+btn('play','Play')+['Bag','Upgrades','Worlds','Quests','Awards'].map(n=>btn('tab:'+n,n,n==tab)).join('');
+if(tab=='Bag')h+=(Object.keys(S.inv).map(n=>row(n+' ×'+S.inv[n],'$'+value(n)*S.inv[n])).join('')||row('Empty. Mine the glowing veins.'))+btn('sell','Sell all')+btn('ring','Return to ring');
+if(tab=='Upgrades')h+=Object.keys(UPS).map(k=>row(UPS[k][0]+', level '+S.up[k],btn('up:'+k,'$'+price(k),S.money<price(k)))).join('');
+if(tab=='Worlds')h+=WORLDS.map((w,i)=>row(w.name+': '+w.ores.map(o=>o[0]).join(', '),S.open.includes(i)?btn('go:'+i,i==S.world?'New shaft':'Travel'):btn('buy:'+i,'$'+w.cost+(w.pick?', pickaxe '+w.pick:''),S.money<w.cost||S.up.power<w.pick))).join('')+row('Descend: restart money, upgrades and worlds for +50% sale value. Needs $50000 earned this run.',btn('star','Descend',S.earned<50000));
+if(tab=='Quests'){const q=quest();h+=row('Quest '+(S.qi+1)+': '+q.text+' ('+S.qp+'/'+q.n+')','$'+q.pay)}
+if(tab=='Awards')h+=ACH.map(a=>row((S.ach.includes(a[0])?'✅ ':'🔒 ')+a[0]+': '+a[2]+' '+(a[1]=='earned'?'dollars earned':a[1]=='rare'?'rare drops':a[1]=='ores'?'ores':'blocks'),'$'+a[3])).join('');
+el.innerHTML=h}
+function setOpen(o){open=o;mining=false;for(const k in keys)keys[k]=0;if(o&&document.pointerLockElement)document.exitPointerLock();menu()}
+function lock(){try{const p=R.domElement.requestPointerLock();if(p)p.catch(()=>{})}catch(e){}}
+function ring(){cam.position.set(SPAWN+.5,1.6,SPAWN+.5)}
+$('menu').onclick=e=>{const d=e.target.dataset.a;if(!d)return;const[a,v]=d.split(':');
+if(a=='play'){setOpen(false);lock();return}
+if(a=='tab')tab=v;if(a=='sell')sell();if(a=='ring')ring();
+if(a=='up'&&S.money>=price(v)){S.money-=price(v);S.up[v]++;tone(700,.25)}
+if(a=='buy'&&S.money>=WORLDS[v].cost){S.money-=WORLDS[v].cost;S.open.push(+v);load(+v)}
+if(a=='go')load(+v);
+if(a=='star'){const k={stars:S.stars+1,ach:S.ach,mined:S.mined,ores:S.ores,rare:S.rare};S=Object.assign(fresh(),k);load(0)}
+save();hud();menu()};
+
+/* input */
+const keys={};
+addEventListener('keydown',e=>{if(['Tab','Space'].includes(e.code)||e.code.startsWith('Arrow'))e.preventDefault();
+if(e.code=='Tab'||e.code=='KeyI')return setOpen(!open);if(open)return;keys[e.code]=1;if(e.code=='KeyE')sell();if(e.code=='KeyR')ring()});
+addEventListener('keyup',e=>keys[e.code]=0);
+R.domElement.onmousedown=()=>{if(open)return;mining=true;if(!document.pointerLockElement)lock()};
+addEventListener('mouseup',()=>mining=false);
+addEventListener('blur',()=>{mining=false;for(const k in keys)keys[k]=0});
+addEventListener('mousemove',e=>{if(open||!(document.pointerLockElement||mining))return;yaw-=e.movementX*.0025;pitch=Math.max(-1.5,Math.min(1.5,pitch-e.movementY*.0025))});
+const free=(x,z)=>[-.25,.25].every(a=>[-.25,.25].every(b=>!get(Math.floor(x+a),0,Math.floor(z+b))&&!get(Math.floor(x+a),1,Math.floor(z+b))));
+
+/* loop */
+const clock=new THREE.Clock();let time=0,bob=0,key='';
+function frame(){requestAnimationFrame(frame);const dt=Math.min(clock.getDelta(),.05);time+=dt;
+if(!open){yaw+=((keys.ArrowLeft||0)-(keys.ArrowRight||0))*dt*2.2;pitch=Math.max(-1.5,Math.min(1.5,pitch+((keys.ArrowUp||0)-(keys.ArrowDown||0))*dt*1.8));
+let f=(keys.KeyW||0)-(keys.KeyS||0),s=(keys.KeyD||0)-(keys.KeyA||0);const l=Math.hypot(f,s);
+if(l){f*=3.5*dt/l;s*=3.5*dt/l;const p=cam.position,nx=p.x-Math.sin(yaw)*f+Math.cos(yaw)*s,nz=p.z-Math.cos(yaw)*f-Math.sin(yaw)*s;if(free(nx,p.z))p.x=nx;if(free(p.x,nz))p.z=nz;bob+=dt*10}}
+shake*=.85;cam.position.y=1.6+Math.sin(bob)*.035;cam.rotation.set(pitch+(Math.random()-.5)*shake,yaw,0);
+target=aim();const k=target?id(target.x,target.y,target.z)+':'+S.world:'';if(k!=key){key=k;dmg=0}
+const active=!open&&(mining||keys.Space);
+if(active||swing>0){const before=swing;swing+=dt*(2.2+S.up.speed*.35);if(before<.55&&swing>=.55&&active)hit();if(swing>=1)swing=0}
+const a=swing<.35?-swing/.35*.5:swing<.55?-.5+(swing-.35)/.2*1.6:swing?1.1*(1-swing)/.45:0;
+pick.position.set(.38-Math.max(a,0)*.15,-.32+Math.sin(bob)*.012,-.75);pick.rotation.set(-.25-a,-1.1,.25);
+$('fill').style.width=target?Math.min(100,dmg/hpOf(target.v)*100)+'%':0;
+$('name').textContent=target?(target.v==1?'Rock':WORLDS[S.world].ores[target.v-2][0]):atRing()?'E to sell':'';
+torches.forEach((t,i)=>{const fl=1+Math.sin(time*11+i)*.1+Math.random()*.08;t.l.intensity=fl;t.f.scale.y=fl});
+bits=bits.filter(b=>{b.life-=dt;b.v.y-=9*dt;b.m.position.addScaledVector(b.v,dt);if(b.life>0)return true;group.remove(b.m);b.m.material.dispose();return false});
+R.clear();R.render(scene,cam);R.clearDepth();R.render(tool,tcam)}
+load(S.world);menu();frame();
+</script></body></html>
